@@ -63,6 +63,27 @@ class SiteTests(unittest.TestCase):
         r=FakeRouter([{'.id':'*1','name':'example.com','comment':'operator'}])
         with self.assertRaises(ValueError):sites.sync(r,sites.records([self.item()]))
         self.assertEqual(r.writes,0)
+    def test_conflict_preserves_rollback_and_names_the_matching_rule_after_reload(self):
+        manual={'.id':'*manual','name':'Example.COM.','match-subdomain':'true','comment':'private note'}
+        router=FakeRouter([manual])
+        previous={'records':sites.records([{**self.item(),'domains':['earlier.example']}])}
+        db={'sites-previous.json':copy.deepcopy(previous)}
+        store=sites.SiteStore(lambda k,d:copy.deepcopy(db.get(k,d)),lambda k,v:db.__setitem__(k,copy.deepcopy(v)))
+        store.update([{**self.item(),'domains':['media.example.com']}])
+        with patch.object(sites,'Router',return_value=router):
+            with self.assertRaisesRegex(sites.DNSConflict,'media.example.com.*«example.com»'):store.apply()
+            status=store.status()
+            self.assertIn('media.example.com',status['message'])
+            self.assertNotIn('private note',status['message'])
+            self.assertTrue(status['pending'])
+            self.assertFalse(status.get('route_cleanup'))
+            self.assertEqual(db['sites-previous.json'],previous)
+            self.assertEqual(router.writes,0)
+            self.assertEqual(router.rows,[manual])
+            store.update([{**self.item(),'domains':['other.example']}])
+            store.apply()
+            self.assertFalse(store.status()['pending'])
+            self.assertIn(manual,router.rows)
     def test_store_apply_rollback_and_failed_retry_preserve_snapshot(self):
         db={};store=sites.SiteStore(lambda k,d:copy.deepcopy(db.get(k,d)),lambda k,v:db.__setitem__(k,copy.deepcopy(v)))
         router=FakeRouter()

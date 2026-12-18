@@ -117,19 +117,40 @@ def clean(row):
     return {key:row.get(key,'false' if key in ('disabled','match-subdomain') else '') for key in
             ('name','type','address-list','forward-to','match-subdomain','disabled','comment')}
 
-def sync(router, desired):
-    """Only touch this feature's DNS records; verify readback. Retry reconciles partial writes."""
-    current=router.request('GET',PATH)
-    names={r['name'] for r in desired}
+class DNSConflict(ValueError):
+    """A read-only check rejected the requested DNS changes."""
+
+def check_conflicts(current, desired):
     # A manually adopted, unchanged rule can coexist with a historical overlap.
     # Never introduce or expand an overlap, and never exempt regex rules.
     unchanged=[clean(r) for r in current if owned(r)]
-    if any(not owned(r) and r.get('disabled','false')=='false' and
-           (r.get('regexp') or any(d not in unchanged and (r.get('name')==n or
-            (r.get('match-subdomain')=='true' and n.endswith('.'+r.get('name',''))) or
-            (d['match-subdomain']=='true' and r.get('name','').endswith('.'+n)))
-            for d in desired for n in [d['name']])) for r in current):
-        raise ValueError('دامنه با قانون DNS موجود تداخل دارد؛ هیچ تغییری اعمال نشد')
+    changed=[d for d in desired if d not in unchanged]
+    for row in current:
+        if owned(row) or row.get('disabled','false')!='false':continue
+        if row.get('regexp'):
+            raise DNSConflict('یک قانون الگوی DNS خارج از پنل فعال است. قوانین IP → DNS → Static را بررسی کنید. روتر تغییر نکرد.')
+        other=row.get('name','').lower().rstrip('.')
+        for rule in changed:
+            name=rule['name']
+            if (other==name or
+                (row.get('match-subdomain')=='true' and name.endswith('.'+other)) or
+                (rule['match-subdomain']=='true' and other.endswith('.'+name))):
+                # Never surface router comments, regular expressions or arbitrary REST errors.
+                try:
+                    target=domain(name)
+                    existing=domain(other)
+                except ValueError:
+                    raise DNSConflict('تداخل با قانون DNS خارج از پنل. بخش IP → DNS → Static را بررسی کنید. روتر تغییر نکرد.') from None
+                raise DNSConflict(f'دامنهٔ «{target}» با قانون «{existing}» در IP → DNS → Static تداخل دارد. روتر تغییر نکرد.')
+
+def sync(router, desired):
+    """Only touch this feature's DNS records; verify readback. Retry reconciles partial writes."""
+    current=router.request('GET',PATH)
+    check_conflicts(current,desired)
+    reconcile(router,current,desired)
+
+def reconcile(router,current,desired):
+    names={r['name'] for r in desired}
     by_name={}
     for row in current:
         if owned(row):by_name.setdefault(row.get('name'),[]).append(row)
@@ -171,15 +192,23 @@ class SiteStore:
     def apply(self,restore=False):
         s=self.state();router=Router()
         if not restore:preflight(router)
-        before=[clean(r) for r in router.request('GET',PATH) if owned(r)]
+        current=router.request('GET',PATH)
+        before=[clean(r) for r in current if owned(r)]
         if restore:
             backup=self.read('sites-previous.json',None)
             if backup is None:raise ValueError('نسخهٔ قبلی موجود نیست')
             desired=backup['records']
         else:
             desired=records(s['items'])
-            if not s.get('incomplete') and not s.get('route_cleanup'):
-                self.save('sites-previous.json',{'records':before})
+        # A rejected draft must not replace the previous rollback point or trigger a rollback.
+        try:
+            check_conflicts(current,desired)
+        except DNSConflict as exc:
+            s['message']=str(exc)
+            self.save('sites.json',s)
+            raise
+        if not restore and not s.get('incomplete') and not s.get('route_cleanup'):
+            self.save('sites-previous.json',{'records':before})
         cleanup=s.get('route_cleanup') or {'records':[],'addresses':[]}
         for row in before+records([{**item,'enabled':True} for item in s['items']]):
             if row not in cleanup['records']:cleanup['records'].append(row)
@@ -187,7 +216,7 @@ class SiteStore:
         s['incomplete']=True
         s['applied_revision']=None;s['message']='در حال اعمال؛ در صورت قطع ارتباط نتیجه را دوباره بررسی کنید';self.save('sites.json',s)
         try:
-            sync(router,desired)
+            reconcile(router,current,desired)
             s['incomplete']=False
             s['applied_revision']=None if restore else revision(s['items'])
             s['message']='قوانین قبلی بازگردانده شدند؛ فهرست ویرایش‌شده حفظ شد' if restore else 'قوانین DNS اعمال و از روتر بازخوانی شدند؛ اتصال واقعی سایت را آزمایش کنید'

@@ -130,6 +130,11 @@ try{
   assert.match(await page.locator('#sites-state').textContent(),/روتر پاسخ نداد/);
   assert.match(await page.locator('#sites-summary').textContent(),/هنوز اعمال نشده/);
   assert.equal(await page.locator('#sites-apply').isEnabled(),true);
+  sites.message='دامنهٔ «media.example» با قانون DNS تداخل دارد. روتر تغییر نکرد.';
+  await page.evaluate(()=>loadSites());
+  assert.match(await page.locator('#sites-state').textContent(),/media\.example/);
+  assert.equal(await custom.locator('textarea').inputValue(),'custom.example\nmedia.example\nextra.example');
+  sites.message='فهرست روی روتر اعمال شد.';
   failApply=false;await postClick('#sites-apply','/api/sites/apply');
   assert.equal(sites.items[1].domains.length,3);
   assert.match(await page.locator('#sites-summary').textContent(),/روی روتر اعمال شده/);
